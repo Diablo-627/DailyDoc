@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import logging
 import os
 import shutil
@@ -23,7 +25,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup
 )
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -55,6 +57,19 @@ BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 PHOTOS_DIR = os.path.join(BASE_DIR, "photos")
 TEMP_DIR = os.path.join(BASE_DIR, "temp")
 TEMPLATE_DOCX = os.path.join(BASE_DIR, "template22.docx")
+
+# Вебхук
+WEBHOOK_PATH = "/webhook"
+# Telegram присылает этот секрет в заголовке каждого запроса. Он вычисляется из токена,
+# поэтому отдельная переменная окружения не нужна, а посторонние его не знают.
+WEBHOOK_SECRET = hashlib.sha256(f"webhook:{API_TOKEN}".encode()).hexdigest()
+
+def get_webhook_url():
+    """Адрес вебхука: WEBHOOK_URL, если задан, иначе адрес сервиса на Render"""
+    url = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if url and not url.endswith(WEBHOOK_PATH):
+        url += WEBHOOK_PATH
+    return url
 
 # Создание директорий
 os.makedirs(PHOTOS_DIR, exist_ok=True)
@@ -104,6 +119,9 @@ class ReportState(StatesGroup):
     fighters = State()
     input_photos = State()
     choosing_tag = State()
+
+# Текстовый ответ на вопрос (не команда)
+TEXT_ANSWER = F.text & ~F.text.startswith("/")
 
 # Глобальные переменные
 user_sessions = {}
@@ -321,7 +339,7 @@ async def generate_command(message: Message, state: FSMContext):
     await generate_docx(message, chat_id, state)
 
 # Обработчики состояний
-@router.message(ReportState.fio)
+@router.message(ReportState.fio, TEXT_ANSWER)
 async def handle_fio(message: Message, state: FSMContext):
     chat_id = message.chat.id
     session = get_or_create_session(chat_id)
@@ -333,7 +351,7 @@ async def handle_fio(message: Message, state: FSMContext):
     await state.set_state(ReportState.team)
     await message.answer("Введите название отряда:")
 
-@router.message(ReportState.team)
+@router.message(ReportState.team, TEXT_ANSWER)
 async def handle_team(message: Message, state: FSMContext):
     chat_id = message.chat.id
     session = get_or_create_session(chat_id)
@@ -345,7 +363,7 @@ async def handle_team(message: Message, state: FSMContext):
     await state.set_state(ReportState.date)
     await message.answer("Введите дату уборки:")
 
-@router.message(ReportState.date)
+@router.message(ReportState.date, TEXT_ANSWER)
 async def handle_date(message: Message, state: FSMContext):
     chat_id = message.chat.id
     session = get_or_create_session(chat_id)
@@ -357,7 +375,7 @@ async def handle_date(message: Message, state: FSMContext):
     await state.set_state(ReportState.address)
     await message.answer("Введите адрес уборки:")
 
-@router.message(ReportState.address)
+@router.message(ReportState.address, TEXT_ANSWER)
 async def handle_address(message: Message, state: FSMContext):
     chat_id = message.chat.id
     session = get_or_create_session(chat_id)
@@ -369,7 +387,7 @@ async def handle_address(message: Message, state: FSMContext):
     await state.set_state(ReportState.bags)
     await message.answer("Введите количество мешков:")
 
-@router.message(ReportState.bags)
+@router.message(ReportState.bags, TEXT_ANSWER)
 async def handle_bags(message: Message, state: FSMContext):
     chat_id = message.chat.id
     session = get_or_create_session(chat_id)
@@ -381,7 +399,7 @@ async def handle_bags(message: Message, state: FSMContext):
     await state.set_state(ReportState.fighters)
     await message.answer("Введите количество бойцов:")
 
-@router.message(ReportState.fighters)
+@router.message(ReportState.fighters, TEXT_ANSWER)
 async def handle_fighters(message: Message, state: FSMContext):
     chat_id = message.chat.id
     session = get_or_create_session(chat_id)
@@ -393,8 +411,20 @@ async def handle_fighters(message: Message, state: FSMContext):
     await state.set_state(ReportState.input_photos)
     await message.answer("Отправляйте фото. Для каждого будет запрошен тип.")
 
+@router.message(
+    StateFilter(
+        ReportState.fio, ReportState.team, ReportState.date,
+        ReportState.address, ReportState.bags, ReportState.fighters
+    ),
+    ~F.text
+)
+async def handle_not_text(message: Message, state: FSMContext):
+    """Фото, стикер и т.п. вместо текстового ответа"""
+    await reset_session_timer(message.chat.id, state)
+    await message.answer("Сейчас нужен ответ текстом. Фото можно будет отправить после заполнения всех полей.")
+
 # Обработчики фото
-@router.message(F.photo)
+@router.message(StateFilter(ReportState.input_photos, ReportState.choosing_tag), F.photo)
 async def handle_photo_only(message: Message, state: FSMContext):
     """Обработчик фото (игнорирует подписи)"""
     chat_id = message.chat.id
@@ -402,28 +432,38 @@ async def handle_photo_only(message: Message, state: FSMContext):
     
     await reset_session_timer(chat_id, state)
     
+    # Внутри блокировки нельзя вызывать await: она остановит весь бот
+    warning = None
     with session["lock"]:
         # Проверяем, не превышен ли лимит фото
         if len(session["photos"]) >= MAX_PHOTOS:
-            await message.answer(f"⚠️ Достигнут лимит в {MAX_PHOTOS} фото! Используйте /generate для создания отчета")
-            return
-        
+            warning = f"⚠️ Достигнут лимит в {MAX_PHOTOS} фото! Используйте /generate для создания отчета"
         # Проверяем, есть ли еще доступные теги
-        if not session["remaining_tags"]:
-            await message.answer("⚠️ Все типы фото использованы! Используйте /generate для создания отчета")
-            return
-            
-        session["photo_queue"].append(message.photo[-1].file_id)
-        logger.info(f"Фото добавлено в очередь. Всего в очереди: {len(session['photo_queue'])}")
+        elif not session["remaining_tags"]:
+            warning = "⚠️ Все типы фото использованы! Используйте /generate для создания отчета"
+        else:
+            session["photo_queue"].append(message.photo[-1].file_id)
+            logger.info(f"Фото добавлено в очередь. Всего в очереди: {len(session['photo_queue'])}")
+    
+    if warning:
+        await message.answer(warning)
+        return
     
     # Если это первое фото в очереди - начинаем обработку
     if len(session["photo_queue"]) == 1:
         await process_next_photo(chat_id, state)
 
+@router.message(F.photo)
+async def handle_photo_without_report(message: Message):
+    """Фото, когда отчет не начат (например, бот перезапустился)"""
+    await message.answer("Отчет не начат. Введите /start и заполните данные, затем отправьте фото.")
+
 async def process_next_photo(chat_id: int, state: FSMContext):
     """Обработка следующего фото в очереди"""
     session = get_or_create_session(chat_id)
     
+    # Внутри блокировки нельзя вызывать await: она остановит весь бот
+    warning = None
     with session["lock"]:
         if session["processing"] or not session["photo_queue"]:
             return
@@ -431,18 +471,17 @@ async def process_next_photo(chat_id: int, state: FSMContext):
         # Проверяем, не превышен ли лимит фото
         if len(session["photos"]) >= MAX_PHOTOS:
             session["photo_queue"] = []
-            await bot.send_message(chat_id, f"⚠️ Достигнут лимит в {MAX_PHOTOS} фото! Используйте /generate")
-            return
-            
-        session["current_file_id"] = session["photo_queue"][0]  # Берем первое фото, но не удаляем из очереди
-        session["processing"] = True
-        
-        if not session["remaining_tags"]:
-            await bot.send_message(chat_id, "⚠️ Все типы фото использованы! Используйте /generate")
-            session["photo_queue"] = []  # Очищаем очередь
-            session["current_file_id"] = None
-            session["processing"] = False
-            return
+            warning = f"⚠️ Достигнут лимит в {MAX_PHOTOS} фото! Используйте /generate"
+        elif not session["remaining_tags"]:
+            session["photo_queue"] = []
+            warning = "⚠️ Все типы фото использованы! Используйте /generate"
+        else:
+            session["current_file_id"] = session["photo_queue"][0]  # Берем первое фото, но не удаляем из очереди
+            session["processing"] = True
+    
+    if warning:
+        await bot.send_message(chat_id, warning)
+        return
     
     # Показываем фото с кнопками выбора типа
     buttons = [
@@ -563,7 +602,9 @@ async def handle_photo_tag(callback: CallbackQuery, state: FSMContext):
         if session["photo_queue"]:
             await process_next_photo(chat_id, state)
 
-    await state.set_state(ReportState.input_photos)
+    # После готового отчета сессии уже нет, и возвращать состояние не нужно
+    if chat_id in user_sessions:
+        await state.set_state(ReportState.input_photos)
 
 # Игнорирование текста (кроме команд)
 @router.message(F.text)
@@ -725,23 +766,38 @@ async def generate_docx(message: Message, chat_id: int, state: FSMContext):
 async def on_startup(dispatcher: Dispatcher):
     """Действия при запуске"""
     logger.info("Бот запущен")
-    webhook_url = os.getenv("WEBHOOK_URL")
-    if webhook_url:
-        await bot.set_webhook(webhook_url)
+    webhook_url = get_webhook_url()
+    if not webhook_url:
+        logger.warning("Адрес вебхука не задан: укажите WEBHOOK_URL")
+        return
+    
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            await bot.set_webhook(webhook_url, secret_token=WEBHOOK_SECRET)
+            logger.info(f"Вебхук установлен: {webhook_url}")
+            return
+        except Exception as e:
+            logger.error(f"Ошибка установки вебхука (попытка {attempt}): {e}")
+            if attempt == max_attempts:
+                raise
+            await asyncio.sleep(3)
 
 async def on_shutdown(dispatcher: Dispatcher):
     """Действия при остановке"""
+    # Вебхук здесь не удаляем: при деплое Render останавливает старую копию уже после
+    # запуска новой, а уснувший бот просыпается именно от запроса на вебхук.
     logger.info("Бот останавливается")
-    await bot.delete_webhook()
     
-    # Очистка временных файлов
-    for root, dirs, files in os.walk(BASE_DIR):
-        for file in files:
-            if file.endswith((".jpg", ".docx")):
-                try:
-                    os.remove(os.path.join(root, file))
-                except Exception as e:
-                    logger.error(f"Ошибка очистки: {e}")
+    # Очистка временных файлов (только рабочие папки, шаблоны не трогаем)
+    for work_dir in (PHOTOS_DIR, TEMP_DIR):
+        for root, dirs, files in os.walk(work_dir):
+            for file in files:
+                if file.endswith((".jpg", ".docx")):
+                    try:
+                        os.remove(os.path.join(root, file))
+                    except Exception as e:
+                        logger.error(f"Ошибка очистки: {e}")
     
     # Очистка сессий
     with session_lock:
@@ -755,18 +811,31 @@ async def on_shutdown(dispatcher: Dispatcher):
             pass
     session_timers.clear()
 
-# Запуск приложения
-if __name__ == "__main__":
-    app = web.Application()
+@web.middleware
+async def check_webhook_secret(request: web.Request, handler):
+    """Пропускает на вебхук только запросы от Telegram"""
+    if request.path == WEBHOOK_PATH:
+        received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(received.encode(errors="replace"), WEBHOOK_SECRET.encode()):
+            return web.Response(status=401, text="Unauthorized")
+    return await handler(request)
+
+async def healthz(request: web.Request):
+    """Проверка работоспособности для Render"""
+    return web.Response(text="ok")
+
+def create_app() -> web.Application:
+    app = web.Application(middlewares=[check_webhook_secret])
+    app.router.add_get("/healthz", healthz)
     
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
     
-    webhook_handler = SimpleRequestHandler(
-        dispatcher=dp,
-        bot=bot,
-    )
-    webhook_handler.register(app, path="/webhook")
-    
+    SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path=WEBHOOK_PATH)
+    setup_application(app, dp, bot=bot)
+    return app
+
+# Запуск приложения
+if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    web.run_app(app, host="0.0.0.0", port=port)
+    web.run_app(create_app(), host="0.0.0.0", port=port)
